@@ -51,7 +51,43 @@ The snippet above allows optionally starting the built-in in your LOB applicatio
 
 Please when copy/pasting the sample code  use common sense and change the prefix of these environment variables to include your LOB application name.
 
-To reduce footprint on final executable you can optionally exclude `cZipArchive.cls` from your project by using `VNC_NO_ZLIB = 1` in conditional compilation settings which will remove (or reduce) some of the server functionalities. Similarly, the administrative console can be excluded with `VNC_NO_CONSOLE = 1`.
+To reduce footprint on final executable you can optionally exclude `cZipArchive.cls` from your project by using `VNC_NO_ZLIB = 1` in conditional compilation settings which will remove (or reduce) some of the server functionalities. Similarly, the administrative console can be excluded with `VNC_NO_CONSOLE = 1` and the clipboard forwarding with `VNC_NO_CLIPBOARD = 1`.
+
+### Clipboard
+
+While at least one client is connected, `TimerProc` polls
+`GetClipboardSequenceNumber()` (cheap) and, when the target's clipboard changes,
+reads the text (`vbCFUnicodeText`, falling back to `vbCFText`) and broadcasts a
+standard `ServerCutText` (type 3) in ISO-8859-1 to every authenticated
+connection. The message is queued on the chat channel so it never competes with
+the framebuffer or trips the frame-stall watchdog; text above 256 KB is
+truncated. `ClientCutText` received from viewers is still applied to the Windows
+clipboard and the resulting sequence number is recorded so the poll does not
+echo the same text back. Plain RFB only carries ISO-8859-1, so characters
+outside that range (emoji, other scripts) arrive as `?`. Clients that do not
+want clipboard sync simply ignore the message (the web viewer only applies it
+while its clipboard button is on).
+
+### Frame pacing
+
+Viewers that advertise `Fence`/`ContinuousUpdates` (noVNC, TigerVNC) are
+**request-driven**: the server only captures and encodes a frame when the client
+has an outstanding `FramebufferUpdateRequest`. Other viewers (UltraVNC) use
+**push** mode, sending changes as they happen. In both modes a frame that has
+not drained is dropped instead of being queued. Because a request-driven viewer
+only asks for the next frame after receiving the current one, a queued frame
+whose tail stops draining (dead relay/NAT/Cloudflare) would freeze the session
+forever: a watchdog drops the connection when the send buffer makes no progress
+for 10s so the viewer reconnects. The `MaxFPS` property caps the
+capture loop (default **30** FPS; `0` restores the legacy uncapped behaviour):
+
+```vb
+    m_oServer.MaxFPS = 25
+    m_oServer.Init "0.0.0.0", 35901, "senha"
+```
+
+On machines without DXGI (Windows 7, some VMs), capture falls back to GDI; in
+that mode the whole screen is only re-sent when its pixels actually change.
 
 ### Monitor selection
 

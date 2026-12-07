@@ -30,6 +30,7 @@ Private Const MODULE_NAME As String = "cVncServer"
 #Const ImplTextChat = (VNC_NO_TEXT_CHAT = 0)
 #Const ImplConsole = (VNC_NO_CONSOLE = 0)
 #Const ImplZlib = (VNC_NO_ZLIB = 0)
+#Const ImplClipboard = (VNC_NO_CLIPBOARD = 0)
 #Const ImplHistograms = (VNC_HISTOGRAMS = 1)
 #Const ImplNoIdeProtection = (MST_NO_IDE_PROTECTION <> 0)
 #Const ImplUseDebugLog = (USE_DEBUG_LOG <> 0)
@@ -120,6 +121,9 @@ Private Const SIGN_BIT                      As Long = &H80000000
 Private Declare Sub CopyMemory Lib "kernel32" Alias "RtlMoveMemory" (Destination As Any, Source As Any, ByVal Length As Long)
 Private Declare Function IsBadReadPtr Lib "kernel32" (ByVal lp As Long, ByVal ucb As Long) As Long
 Private Declare Function GetCurrentProcess Lib "kernel32" () As Long
+Private Declare Function GetTickCount Lib "kernel32" () As Long
+Private Declare Function GetClipboardSequenceNumber Lib "user32" () As Long
+Private Declare Function RtlCompareMemory Lib "ntdll" (ByVal Source1 As Long, ByVal Source2 As Long, ByVal Length As Long) As Long
 Private Declare Function GetLogicalDriveStringsA Lib "kernel32" (ByVal nBufferLength As Long, lpBuffer As Any) As Long
 Private Declare Function GetDriveTypeA Lib "kernel32" (nDrive As Any) As Long
 Private Declare Function FindFirstFile Lib "kernel32" Alias "FindFirstFileW" (ByVal lpFileName As Long, ByVal lpFindFileData As Long) As Long
@@ -142,6 +146,11 @@ Private Declare Function CloseHandle Lib "kernel32" (ByVal hObject As Long) As L
 Private Declare Sub mouse_event Lib "user32" (ByVal dwFlags As Long, ByVal dx As Long, ByVal dy As Long, ByVal cButtons As Long, ByVal dwExtraInfo As Long)
 Private Declare Function SendInput Lib "user32" (ByVal nInputs As Long, pInputs As Any, ByVal cbSize As Long) As Long
 Private Declare Function MapVirtualKeyA Lib "user32" (ByVal uCode As Long, ByVal uMapType As Long) As Long
+'--- teclado: atalhos (Ctrl/Alt + ASCII) precisam do VK real da tecla
+Private Declare Function pvGetForegroundWindow Lib "user32" Alias "GetForegroundWindow" () As Long
+Private Declare Function pvGetWindowThreadProcessId Lib "user32" Alias "GetWindowThreadProcessId" (ByVal hWnd As Long, ByVal lpdwProcessId As Long) As Long
+Private Declare Function pvGetKeyboardLayout Lib "user32" Alias "GetKeyboardLayout" (ByVal idThread As Long) As Long
+Private Declare Function pvVkKeyScanEx Lib "user32" Alias "VkKeyScanExW" (ByVal ch As Long, ByVal dwhkl As Long) As Long
 '--- SAS (Ctrl+Alt+Del): carrega sas.dll do System32 e chama SendSAS por ponteiro
 Private Declare Function LoadLibraryA Lib "kernel32" (ByVal lpLibFileName As String) As Long
 Private Declare Function pvGetProcAddress Lib "kernel32" Alias "GetProcAddress" (ByVal hModule As Long, ByVal lpProcName As String) As Long
@@ -504,6 +513,8 @@ Private Enum RfbEncodingEnum
     rfbEncTightPNG = -260
     '--- pseudo-encodings
     rfbEncPsCursorWithAlpha = -314
+    rfbEncPsContinuousUpdates = -313
+    rfbEncPsFence = -312
     rfbEncPsExtendedDesktopSize = -308
     rfbEncPsCompressionLevel = -256
     rfbEncPsCursor = -239
@@ -763,6 +774,7 @@ Private Const LNG_TILE_SIZE         As Long = 256
 Private Const LNG_CHALLENGE_SIZE    As Long = 16
 Private Const LNG_TIGHT_MIN_TO_COMPRESS As Long = 12
 Private Const LNG_MAX_BUFFER_SIZE   As Long = 5& * 1024 * 1024
+Private Const LNG_DEF_MAX_FPS       As Long = 30
 Private Const LNG_CONSOLE_COLS      As Long = 120
 Private Const LNG_CONSOLE_ROWS      As Long = 30
 
@@ -794,13 +806,30 @@ Private m_bSasLoaded            As Boolean
 Private m_lSasProc              As Long
 Private m_bCadCtrl              As Boolean
 Private m_bCadAlt               As Boolean
+Private m_baAsciiVk(0 To 126)  As Byte
 Private m_uClientPointerEvent   As RfbClientPointerEvent
 Private m_uClientCutText        As RfbClientCutText
+'--- clipboard do alvo (target -> viewer)
+Private m_sClipUltimo           As String
+Private m_lClipSeq              As Long
 Private m_uCaptureCtx           As UcsCaptureContext
 Private m_uCaptureFrame         As UcsCaptureFrame
+Private m_baGdiPrev()           As Byte
 Private m_lUltCursorShapeSize   As Long
 Private m_bCursorPendente       As Boolean
 Private m_pTimer                As IUnknown
+Private m_lMaxFPS               As Long
+Private m_bFrameRequestPending  As Boolean
+Private m_lStatTick             As Long
+Private m_bClientGated         As Boolean
+Private m_bFullUpdateRequested  As Boolean
+Private m_lStallTick            As Long
+Private m_lStallPos             As Long
+Private m_bStallClose           As Boolean
+Private m_lStatFrames           As Long
+Private m_lStatTiles            As Long
+Private m_lStatBytes            As Currency
+Private m_lNextFrameTick        As Long
 #If ImplZlib Then
     Private m_oZipArchive       As cZipArchive
     Private m_hDeflateCtx       As Long
@@ -827,6 +856,7 @@ Private Type UcsBuffer
     Pos                 As Long
     Size                As Long
     Paused              As Boolean
+    StatBytes           As Currency
 End Type
 
 Private Type UcsConsoleContext
@@ -898,6 +928,8 @@ Private Type UcsCaptureFrame
     PointerShapeBufferSize As Long
     NumTiles            As Long
     Tiles()             As UcsCaptureTile
+    GdiFullFrame        As Boolean
+    GdiFullFrameSize    As Long
 End Type
 
 Private Type UcsTightTransfer
@@ -965,6 +997,20 @@ End Property
 
 Public Property Let AppName(sValue As String)
     m_sAppName = sValue
+End Property
+
+'--- teto de frames por segundo do loop de captura (0 = sem limite, legado)
+Public Property Get MaxFPS() As Long
+    MaxFPS = m_lMaxFPS
+End Property
+
+Public Property Let MaxFPS(ByVal vValue As Long)
+    If vValue < 0 Then
+        vValue = 0
+    ElseIf vValue > 120 Then
+        vValue = 120
+    End If
+    m_lMaxFPS = vValue
 End Property
 
 Private Property Get pvAddressOfTimerProc() As cVncServer
@@ -1047,7 +1093,7 @@ Private Function pvCtrlFormatDeviceList() As String
     Set cDevices = pvCaptureEnumDevices()
     sOut = "OK " & cDevices.Count & " " & m_lDeviceIndex
     For lIdx = 1 To cDevices.Count
-        vDevice = cDevices.Item(lIdx)
+        vDevice = cDevices.item(lIdx)
         sName = Replace(At(vDevice, 0), " ", "_")
         sOut = sOut & " " & (lIdx - 1) & ":" & sName & ":" & At(vDevice, 2) & "x" & At(vDevice, 3) & _
             ":" & At(vDevice, 4) & "," & At(vDevice, 5)
@@ -1130,6 +1176,7 @@ Friend Function frNewConnection(oSocket As cAsyncSocket, oParent As cVncServer) 
     '--- novo cliente: zera o estado dos modificadores do combo Ctrl+Alt+Del
     m_bCadCtrl = False
     m_bCadAlt = False
+    Erase m_baAsciiVk
     '--- init WIC state
     If WICCreateImagingFactory_Proxy(WINCODEC_SDK_VERSION2, m_pWicFactory) < 0 Then
         Call WICCreateImagingFactory_Proxy(WINCODEC_SDK_VERSION1, m_pWicFactory)
@@ -1183,7 +1230,7 @@ Friend Sub frExclusiveConnection(oConn As cVncServer)
     Dim lIdx            As Long
     
     For lIdx = m_cConnections.Count To 1 Step -1
-        If Not m_cConnections.Item(lIdx) Is oConn Then
+        If Not m_cConnections.item(lIdx) Is oConn Then
             m_cConnections.Remove lIdx
         End If
     Next
@@ -1503,6 +1550,9 @@ DoAuth:
     Loop
     Exit Sub
 QH:
+    #If ImplUseDebugLog Then
+        DebugLog MODULE_NAME, "pvHandleReceive", "desync/encerramento do protocolo (estado -> None); conexao para de processar mensagens", vbLogEventTypeWarning
+    #End If
     m_eState = uscStaNone
     Exit Sub
 EH:
@@ -1585,6 +1635,10 @@ Private Function pvHandleClientMessage(uInput As UcsBuffer) As Boolean
                             End If
                         Case rfbEncUltra, rfbEncUltra2
                             .ClientFingerPrint = ucsClnUltraVNC
+                        Case rfbEncPsFence, rfbEncPsContinuousUpdates
+                            '--- viewer que reenvia FramebufferUpdateRequest sozinho
+                            '--- (noVNC/TigerVNC): pode ditar o ritmo do envio
+                            m_bClientGated = True
                         Case rfbEncRRE, rfbEncCoRRE, rfbEncHextile, rfbEncZlibHextile, rfbEncTRLE, rfbEncZRLE, _
                                 rfbEncHitachiZYWRLE, rfbEncJRLE, rfbEncJRLE2, rfbEncTightPNG, _
                                 rfbEncPsPointerPosition, rfbEncPsLastRect, rfbEncPsExtendedClipboard
@@ -1602,8 +1656,26 @@ Private Function pvHandleClientMessage(uInput As UcsBuffer) As Boolean
                             .ClientFingerPrint = ucsClnFreeVNC
                         End If
                     End If
+                    '--- viewers "gated" (noVNC/TigerVNC) que listam Raw antes de
+                    '--- Tight/Zlib receberiam 4 bytes/pixel; prefere a comprimida.
+                    '--- UltraVNC e outros viewers de push mantem a escolha original.
+                    If m_bClientGated And .PrefEncoding = rfbEncRaw Then
+                        If pvHasSupport(rfbEncTight) Then
+                            .PrefEncoding = rfbEncTight
+                        ElseIf pvHasSupport(rfbEncZlib) Then
+                            .PrefEncoding = rfbEncZlib
+                        End If
+                    End If
                 End With
             End If
+            #If ImplUseDebugLog Then
+                DebugLog MODULE_NAME, FUNC_NAME, "SetEncodings: pref=" & m_uClientEncodings.PrefEncoding & _
+                    " jpegQ=" & m_uClientEncodings.JpegQualityLevel & _
+                    " compLvl=" & m_uClientEncodings.CompressionLevel & _
+                    " fp=" & m_uClientEncodings.ClientFingerPrint & _
+                    " gated=" & m_bClientGated & _
+                    " n=" & m_uClientEncodings.NumberOfEncodings, vbLogEventTypeInformation
+            #End If
             .Pos = .Pos + sizeof_RfbClientSetEncodings + m_uClientEncodings.NumberOfEncodings * 4
         Case rfbMsgFramebufferUpdateRequest
             If .Size - .Pos < sizeof_RfbClientFramebufferUpdateRequest Then
@@ -1617,7 +1689,9 @@ Private Function pvHandleClientMessage(uInput As UcsBuffer) As Boolean
                 .Height = pvNetworkShort(.Height)
             End With
             .Pos = .Pos + sizeof_RfbClientFramebufferUpdateRequest
+            m_bFrameRequestPending = True
             If m_uClientFramebufferUpdate.Incremental = 0 Then
+                m_bFullUpdateRequested = True
                 Call RedrawWindow(0, ByVal 0, 0, RDW_INVALIDATE Or RDW_ALLCHILDREN)
                 #If ImplZlib Then
                     If Not m_oZipArchive Is Nothing And m_uClientEncodings.PrefEncoding = rfbEncTight Then
@@ -1943,7 +2017,7 @@ Private Function pvSendSAS() As Boolean
         '--- so marca como carregado se resolveu, para tentar de novo depois
         m_bSasLoaded = (m_lSasProc <> 0)
         #If ImplUseDebugLog Then
-            DebugLog MODULE_NAME, FUNC_NAME, "sas.dll=" & sDll & " SendSAS=&H" & Hex$(m_lSasProc)
+            DebugLog MODULE_NAME, FUNC_NAME, "sas.dll=" & sDll & " SendSAS=&H" & hex$(m_lSasProc)
         #End If
     End If
     If m_lSasProc = 0 Then
@@ -1953,7 +2027,7 @@ Private Function pvSendSAS() As Boolean
     hResult = pvCallProc1(m_lSasProc, 0)
     pvSendSAS = (hResult = 0)
     #If ImplUseDebugLog Then
-        DebugLog MODULE_NAME, FUNC_NAME, "SendSAS hr=&H" & Hex$(hResult)
+        DebugLog MODULE_NAME, FUNC_NAME, "SendSAS hr=&H" & hex$(hResult)
     #End If
 QH:
     Exit Function
@@ -1966,6 +2040,7 @@ Private Function pvHandleKeyEvent(uEvent As RfbClientKeyEvent) As Boolean
     Const UNICODE_FLAG  As Long = &H1000000
     Dim uInput          As KEYBOARD_INPUT
     Dim bExtended       As Boolean
+    Dim bVk             As Boolean
     
     On Error GoTo EH
     #If ImplUseDebugLog Then
@@ -2006,6 +2081,34 @@ Private Function pvHandleKeyEvent(uEvent As RfbClientKeyEvent) As Boolean
         uInput.wScan = uEvent.Key And &H7FFF
         uInput.dwFlags = uInput.dwFlags Or KEYEVENTF_UNICODE
     Else
+        '--- Ctrl/Alt + tecla ASCII: injeta o VK real. KEYEVENTF_UNICODE gera
+        '--- um WM_CHAR ("c") e o aplicativo do alvo nao reconhece Ctrl+C,
+        '--- Ctrl+V, Alt+F etc. Ctrl+Alt juntos ficam no caminho Unicode
+        '--- (AltGr: @, \, euro) e acentos (160..255) nao mudam.
+        Select Case uEvent.Key
+        Case 32 To 126
+            If uEvent.DownFlag <> 0 Then
+                bVk = (m_bCadCtrl And Not m_bCadAlt) Or (m_bCadAlt And Not m_bCadCtrl)
+            Else
+                '--- Na soltura segue o caminho do keydown (flag por tecla):
+                '--- se o Ctrl/Alt for solto antes da tecla, o VK nao fica preso.
+                bVk = (m_baAsciiVk(uEvent.Key) <> 0)
+            End If
+            If bVk Then
+                If pvAsciiToVirtualKey(uEvent.Key, uInput.wVk) Then
+                    If uEvent.DownFlag <> 0 Then
+                        m_baAsciiVk(uEvent.Key) = 1
+                    Else
+                        m_baAsciiVk(uEvent.Key) = 0
+                    End If
+                    uInput.wScan = MapVirtualKeyA(uInput.wVk, 0)
+                    Call SendInput(1, uInput, LenB(uInput))
+                    pvHandleKeyEvent = True
+                    GoTo QH
+                End If
+            End If
+            m_baAsciiVk(uEvent.Key) = 0
+        End Select
         Select Case uEvent.Key
         Case 32 To 126, 160 To 255
             uInput.wScan = uEvent.Key
@@ -2048,6 +2151,41 @@ Private Function pvMapToVirtualKey(ByVal lKey As Long, nVk As Integer, bExtended
             Exit For
         End If
     Next
+End Function
+
+Private Function pvAsciiToVirtualKey(ByVal lKey As Long, nVk As Integer) As Boolean
+    Const FUNC_NAME     As String = "pvAsciiToVirtualKey"
+    Dim lHkl            As Long
+    Dim lScan           As Long
+    Dim lWnd            As Long
+    
+    On Error GoTo EH
+    If lKey < 32 Or lKey > 126 Then
+        Exit Function
+    End If
+    '--- O idioma do teclado pode ser por janela: usa o layout da janela em foco
+    '--- (o mesmo que o usuario ve) e cai no layout da thread se nao houver foco.
+    lWnd = pvGetForegroundWindow()
+    If lWnd <> 0 Then
+        lHkl = pvGetKeyboardLayout(pvGetWindowThreadProcessId(lWnd, 0))
+    End If
+    If lHkl = 0 Then
+        lHkl = pvGetKeyboardLayout(0)
+    End If
+    lScan = pvVkKeyScanEx(lKey, lHkl)
+    If (lScan And &HFFFF&) = &HFFFF& Then
+        Exit Function
+    End If
+    '--- Caractere que so sai com Ctrl/Alt no layout (AltGr) nao vira atalho:
+    '--- mantem o texto Unicode (ex.: @ em ABNT2).
+    If (lScan And &H600&) <> 0 Then
+        Exit Function
+    End If
+    nVk = CInt(lScan And &HFF&)
+    pvAsciiToVirtualKey = (nVk <> 0)
+    Exit Function
+EH:
+    PrintError FUNC_NAME
 End Function
 
 Private Function pvHandlePointerEvent(ByVal lLeft As Long, ByVal lTop As Long, uEvent As RfbClientPointerEvent) As Boolean
@@ -2124,16 +2262,137 @@ End Function
 
 Private Function pvHandleCutEvent(uEvent As RfbClientCutText) As Boolean
     Const FUNC_NAME     As String = "pvHandleCutEvent"
+    Dim sText           As String
+    Dim bOk             As Boolean
+    #If ImplClipboard Then
+        Dim oParent     As cVncServer
+    #End If
     
     On Error GoTo EH
+    sText = Replace(StrConv(uEvent.Text, vbUnicode, GetSystemDefaultLCID()), vbLf, vbCrLf)
+    '--- o clipboard pode estar travado por outro processo (erro 521):
+    '--- ignora este "colar" em vez de derrubar a conexao do viewer
+    On Error Resume Next
     Clipboard.Clear
-    Clipboard.SetText Replace(StrConv(uEvent.Text, vbUnicode, GetSystemDefaultLCID()), vbLf, vbCrLf)
+    Clipboard.SetText sText
+    bOk = (Err.Number = 0)
+    Err.Clear
+    On Error GoTo EH
+    #If ImplClipboard Then
+        '--- o alvo ja tem esse texto: registra na conexao pai para o poll
+        '--- nao devolver o mesmo conteudo ao viewer (eco do "Enviar")
+        If bOk Then
+            On Error Resume Next
+            Set oParent = pvParent
+            If Not oParent Is Nothing Then
+                oParent.frClipboardAck sText
+            End If
+            Err.Clear
+            On Error GoTo EH
+        End If
+    #End If
     '--- success
     pvHandleCutEvent = True
     Exit Function
 EH:
     PrintError FUNC_NAME
 End Function
+
+'= area de transferencia (target -> viewer) ==============================
+
+#If ImplClipboard Then
+'--- o tecnico mandou um texto para o alvo (ClientCutText): o clipboard do
+'--- alvo acabou de mudar por nossa causa; registra o texto e a sequencia
+'--- atual para o poll do TimerProc nao reenviar o mesmo texto ao viewer.
+Friend Sub frClipboardAck(ByVal sText As String)
+    m_sClipUltimo = sText
+    m_lClipSeq = GetClipboardSequenceNumber()
+End Sub
+
+'--- enfileira um ServerCutText (tipo 3 + 3 bytes de padding + tamanho +
+'--- texto ISO-8859-1) no canal de chat: nao disputa com o frame nem com o
+'--- watchdog de frame preso. O viewer decide se usa (botao do clipboard).
+Friend Function frSendClipboardText(ByVal sText As String) As Boolean
+    Dim baText()        As Byte
+    
+    If Len(sText) = 0 Then
+        '--- success (nada a enviar)
+        frSendClipboardText = True
+        Exit Function
+    End If
+    baText = StrConv(sText, vbFromUnicode, GetSystemDefaultLCID())
+    pvBufferWriteLong m_uSendBuffer(ucsChaChat), rfbMsgServerCutText
+    pvBufferWriteLong m_uSendBuffer(ucsChaChat), 0, Size:=3
+    pvBufferWriteLong m_uSendBuffer(ucsChaChat), UBound(baText) + 1, Size:=4
+    pvBufferWriteArray m_uSendBuffer(ucsChaChat), baText
+    '--- success (or failure)
+    frSendClipboardText = pvBufferSendAsync(m_uSendBuffer(ucsChaChat))
+End Function
+
+'--- rodada no TimerProc do listener (so existe com conexao aberta): a
+'--- sequencia do clipboard e barata; o texto so e lido quando algo mudou.
+Private Sub pvClipboardPoll()
+    Const FUNC_NAME     As String = "pvClipboardPoll"
+    Const CLIP_MAX_CHARS As Long = 262144
+    Dim lSeq            As Long
+    Dim sText           As String
+    Dim oConn           As cVncServer
+    
+    On Error GoTo EH
+    If m_cConnections Is Nothing Then
+        Exit Sub
+    End If
+    If m_cConnections.Count = 0 Then
+        Exit Sub
+    End If
+    lSeq = GetClipboardSequenceNumber()
+    If lSeq = 0 Then
+        '--- sem acesso ao clipboard deste desktop (ex.: Winlogon)
+        Exit Sub
+    End If
+    If m_lClipSeq = lSeq Then
+        Exit Sub
+    End If
+    m_lClipSeq = lSeq
+    sText = pvClipboardRead()
+    If Len(sText) = 0 Then
+        Exit Sub
+    End If
+    If Len(sText) > CLIP_MAX_CHARS Then
+        sText = Left$(sText, CLIP_MAX_CHARS)
+    End If
+    If sText = m_sClipUltimo Then
+        Exit Sub
+    End If
+    m_sClipUltimo = sText
+    For Each oConn In m_cConnections
+        If oConn.Ready Then
+            oConn.frSendClipboardText sText
+        End If
+    Next
+    Exit Sub
+EH:
+    PrintError FUNC_NAME
+End Sub
+
+'--- texto (Unicode preferencial) do clipboard do alvo; "" se indisponivel.
+Private Function pvClipboardRead() As String
+    Dim sText           As String
+    
+    On Error GoTo EH
+    'If Clipboard.GetFormat(vbCFText) Then
+    '    sText = Clipboard.GetText(vbCFText)
+    'Else
+    If Clipboard.GetFormat(vbCFText) Then
+        sText = Clipboard.GetText()
+    End If
+    pvClipboardRead = sText
+    Exit Function
+EH:
+    Err.Clear
+    pvClipboardRead = vbNullString
+End Function
+#End If
 
 '= file transfer =========================================================
 
@@ -2798,17 +3057,58 @@ End Sub
 
 '= desktop duplication ===================================================
 
+'--- algum cliente pediu frame? (ritmo request-driven do RFB)
+Private Function pvAnyConnWantsFrame() As Boolean
+    Dim oConn       As cVncServer
+    For Each oConn In m_cConnections
+        If oConn.frWantsFrame() Then
+            pvAnyConnWantsFrame = True
+            Exit Function
+        End If
+    Next
+End Function
+
+'--- o teto de FPS (MaxFPS) permite capturar agora? (0 = sem limite, legado)
+Private Function pvFrameDue() As Boolean
+    Dim lNow        As Long
+    If m_lMaxFPS <= 0 Then
+        pvFrameDue = True
+        Exit Function
+    End If
+    lNow = GetTickCount()
+    pvFrameDue = ((lNow - m_lNextFrameTick) >= 0)
+End Function
+
+'--- remove (fora da iteracao) as conexoes que o watchdog de frame preso
+'--- encerrou; se for a ultima, o TimerProc tambem para a captura.
+Private Sub pvRemoveStalled()
+    Dim lIdx            As Long
+    Dim oConn           As cVncServer
+    
+    For lIdx = m_cConnections.Count To 1 Step -1
+        Set oConn = m_cConnections.item(lIdx)
+        If oConn.StallClosed Then
+            frCloseConnection oConn
+        End If
+    Next
+End Sub
+
 Public Function TimerProc() As Long
-Attribute TimerProc.VB_MemberFlags = "40"
     Const FUNC_NAME     As String = "TimerProc"
     Dim oConn           As cVncServer
     Dim hProcess        As Long
+    Dim sStat           As String
     
     On Error GoTo EH
     Set m_pTimer = InitFireOnceTimerThunk(Me, pvAddressOfTimerProc.TimerProc)
     For Each oConn In m_cConnections
         oConn.frNotifyBeforeSendFrame
     Next
+    '--- conexoes derrubadas pelo watchdog de frame preso saem fora do For Each
+    pvRemoveStalled
+    #If ImplClipboard Then
+        pvClipboardPoll
+    #End If
     #If ImplConsole Then
         hProcess = m_uCaptureCtx.ConsoleCtx.ProcessInfo.hProcess
     #End If
@@ -2823,19 +3123,33 @@ If m_uCaptureCtx.Duplication Is Nothing And Not m_uCaptureCtx.GdiMode Then
     #If ImplConsole Then
         hProcess = m_uCaptureCtx.ConsoleCtx.ProcessInfo.hProcess
     #End If
-If hProcess <> 0 Or Not m_uCaptureCtx.Duplication Is Nothing Or m_uCaptureCtx.GdiMode Then
+If pvAnyConnWantsFrame() And pvFrameDue() Then
+    '--- so captura quando alguma conexao quer frame e o teto de FPS permite:
+    '--- gated (noVNC) espera o pedido; push (UltraVNC) segue no ritmo do teto.
+    '--- O DXGI acumula os dirty rects entre capturas.
+    If m_lMaxFPS > 0 Then
+        m_lNextFrameTick = GetTickCount() + 1000 \ m_lMaxFPS
+    Else
+        m_lNextFrameTick = 0
+    End If
+    If hProcess <> 0 Or Not m_uCaptureCtx.Duplication Is Nothing Or m_uCaptureCtx.GdiMode Then
         m_uCaptureFrame.NumTiles = 0
         m_uCaptureFrame.NumMoveRects = 0
         m_uCaptureFrame.PointerShapeBufferSize = 0
+        m_uCaptureFrame.GdiFullFrame = False
+        m_uCaptureFrame.GdiFullFrameSize = 0
         If pvCaptureFrame(m_uCaptureCtx, m_uCaptureFrame) Then
             If m_uCaptureFrame.PointerShapeBufferSize > 0 Then
                 m_lUltCursorShapeSize = m_uCaptureFrame.PointerShapeBufferSize
             End If
             For Each oConn In m_cConnections
-                oConn.frNotifySendFrame m_uCaptureFrame
+                If oConn.frWantsFrame() Then
+                    oConn.frNotifySendFrame m_uCaptureFrame
+                End If
             Next
         End If
     End If
+End If
     For Each oConn In m_cConnections
         oConn.frNotifyAfterSendFrame
     Next
@@ -2847,10 +3161,103 @@ If hProcess <> 0 Or Not m_uCaptureCtx.Duplication Is Nothing Or m_uCaptureCtx.Gd
             End If
         End If
     #End If
+    #If ImplUseDebugLog Then
+        If GetTickCount() - m_lStatTick >= 30000 Then
+            If m_lStatTick <> 0 Then
+                For Each oConn In m_cConnections
+                    sStat = oConn.frTakeStats(GetTickCount() - m_lStatTick)
+                    If Len(sStat) > 0 Then
+                        DebugLog MODULE_NAME, "TimerProc", "conn #" & ObjPtr(oConn) & " " & sStat, vbLogEventTypeInformation
+                    End If
+                Next
+            End If
+            m_lStatTick = GetTickCount()
+        End If
+    #End If
 QH:
     Exit Function
 EH:
     PrintError FUNC_NAME
+End Function
+
+'--- o frame GDI (tela inteira) e igual ao ultimo enviado a esta conexao?
+Private Function pvGdiFrameUnchanged(uFrame As UcsCaptureFrame) As Boolean
+    Dim lSize       As Long
+    If uFrame.NumDirtyRects <> 1 Then
+        Exit Function
+    End If
+    lSize = uFrame.GdiFullFrameSize
+    If lSize <= 0 Then
+        Exit Function
+    End If
+    If pvArraySize(m_baGdiPrev) <> lSize Then
+        Exit Function
+    End If
+    pvGdiFrameUnchanged = (RtlCompareMemory(ByVal pvArrayPtr(m_baGdiPrev), ByVal VarPtr(uFrame.DirtyBuffers(0).Data(0)), lSize) = lSize)
+End Function
+
+'--- guarda o frame GDI efetivamente enviado para a proxima comparacao
+Private Sub pvGdiRememberFrame(uFrame As UcsCaptureFrame)
+    Dim lSize       As Long
+    If Not uFrame.GdiFullFrame Then
+        Exit Sub
+    End If
+    If uFrame.NumDirtyRects <> 1 Then
+        Exit Sub
+    End If
+    lSize = uFrame.GdiFullFrameSize
+    If lSize <= 0 Then
+        Exit Sub
+    End If
+    If pvArraySize(m_baGdiPrev) <> lSize Then
+        pvArrayAllocate m_baGdiPrev, lSize, "pvGdiRememberFrame.m_baGdiPrev"
+    End If
+    Call CopyMemory(ByVal pvArrayPtr(m_baGdiPrev), ByVal VarPtr(uFrame.DirtyBuffers(0).Data(0)), lSize)
+End Sub
+
+'--- o TimerProc remove conexoes marcadas pelo watchdog de frame preso
+Friend Property Get StallClosed() As Boolean
+    StallClosed = m_bStallClose
+End Property
+
+'--- esta conexao quer um frame agora?
+'--- gated (Fence/ContinuousUpdates): so quando o viewer pediu outro frame;
+'--- push (UltraVNC etc.): sempre que houver mudanca, com teto de FPS (MaxFPS).
+Friend Function frWantsFrame() As Boolean
+    If m_bClientGated Then
+        frWantsFrame = m_bFrameRequestPending
+    Else
+        frWantsFrame = (m_uClientFramebufferUpdate.MessageType <> 0)
+    End If
+End Function
+
+'--- handshake concluido: pode receber mensagens fora do handshake
+'--- (o poll de clipboard so envia para conexoes prontas)
+Friend Property Get Ready() As Boolean
+    Ready = (m_eState = uscStaExpectClientMessage)
+End Property
+
+'--- devolve e zera os contadores de diagnostico desta conexao
+Friend Function frTakeStats(ByVal lElapsedMs As Long) As String
+    Dim lBytes      As Currency
+    Dim lFrames     As Long
+    Dim lTiles      As Long
+    
+    lBytes = m_uSendBuffer(ucsChaFrame).StatBytes - m_lStatBytes
+    m_lStatBytes = m_uSendBuffer(ucsChaFrame).StatBytes
+    lFrames = m_lStatFrames
+    lTiles = m_lStatTiles
+    m_lStatFrames = 0
+    m_lStatTiles = 0
+    If lElapsedMs <= 0 Then
+        Exit Function
+    End If
+    If lFrames = 0 And lBytes = 0 Then
+        Exit Function
+    End If
+    frTakeStats = "fps=" & Format$(lFrames * 1000 / lElapsedMs, "0.0") & _
+        " KB/s=" & Format$(lBytes / 1024# * 1000 / lElapsedMs, "0.0") & _
+        " tiles/frame=" & Format$(lTiles / IIf(lFrames > 0, lFrames, 1), "0.0")
 End Function
 
 Friend Function frNotifyBeforeSendFrame() As Boolean
@@ -2865,11 +3272,57 @@ Friend Function frNotifyBeforeSendFrame() As Boolean
     '--- success
     frNotifyBeforeSendFrame = True
 QH:
+    pvWatchdogStall
 End Function
+
+'--- Watchdog de frame preso: um frame enfileirado que nao drena (rede morta)
+'--- trava a sessao para sempre, porque o viewer "gated" (noVNC) so pede o
+'--- proximo frame depois de receber o atual. Em vez de congelar a tela ate
+'--- o tecnico apertar F5, encerra a conexao: o viewer reconecta sozinho.
+Private Sub pvWatchdogStall()
+    Const STALL_MS      As Long = 10000
+    Dim lPos            As Long
+    Dim lNow            As Long
+    
+    lPos = m_uSendBuffer(ucsChaFrame).Pos
+    If lPos <= 0 Then
+        m_lStallTick = 0
+        m_lStallPos = 0
+        Exit Sub
+    End If
+    lNow = GetTickCount()
+    If m_lStallPos <> lPos Then
+        '--- ainda drenando (progresso desde o ultimo tick)
+        m_lStallPos = lPos
+        m_lStallTick = lNow
+        Exit Sub
+    End If
+    If m_lStallTick = 0 Then
+        m_lStallTick = lNow
+        Exit Sub
+    End If
+    If lNow - m_lStallTick < STALL_MS Then
+        Exit Sub
+    End If
+    #If ImplUseDebugLog Then
+        DebugLog MODULE_NAME, "pvWatchdogStall", "frame preso por " & (lNow - m_lStallTick) & _
+            "ms (pos=" & lPos & " size=" & m_uSendBuffer(ucsChaFrame).Size & _
+            " gated=" & m_bClientGated & " pendente=" & m_bFrameRequestPending & _
+            "); encerrando conexao", vbLogEventTypeError
+    #End If
+    m_lStallTick = 0
+    m_lStallPos = 0
+    '--- marca para o TimerProc remover a conexao fora da iteracao
+    m_bStallClose = True
+    m_bFrameRequestPending = False
+    On Error Resume Next
+    m_oSocket.Close_
+End Sub
 
 Friend Function frNotifySendFrame(uCaptureFrame As UcsCaptureFrame) As Boolean
     Dim lShapeSize      As Long
     Dim bEnviouCursor   As Boolean
+    Dim bTemAlgo        As Boolean
 
     '--- cliente novo ainda nao recebeu cursor: reenvia o ultimo shape conhecido
     lShapeSize = uCaptureFrame.PointerShapeBufferSize
@@ -2878,21 +3331,56 @@ Friend Function frNotifySendFrame(uCaptureFrame As UcsCaptureFrame) As Boolean
     End If
     If m_uClientFramebufferUpdate.MessageType = 0 Then
         GoTo QH
-    ElseIf Not pvHasSupport(rfbEncRaw) Then
+    End If
+    '--- viewer "gated" (noVNC/TigerVNC): so responde quando ele pediu outro frame
+    If m_bClientGated And Not m_bFrameRequestPending Then
+        GoTo QH
+    End If
+    If Not pvHasSupport(rfbEncRaw) Then
         If Not pvSendEmptyFramebufferUpdate(m_uSendBuffer(ucsChaFrame)) Then
             GoTo QH
         End If
-    ElseIf uCaptureFrame.NumTiles + uCaptureFrame.NumMoveRects + uCaptureFrame.PointerShapeBufferSize = 0 And uCaptureFrame.PointerPosition.Position.X = -1 Then
-        '--- do nothing
-    Else
-        If m_uSendBuffer(ucsChaFrame).Paused And m_uSendBuffer(ucsChaFrame).Size > LNG_MAX_BUFFER_SIZE Then
-            m_uSendBuffer(ucsChaFrame).Size = 0
-        End If
-        If Not pvCaptureSend(uCaptureFrame, m_uSendBuffer(ucsChaFrame)) Then
-            GoTo QH
-        End If
-        bEnviouCursor = (uCaptureFrame.PointerShapeBufferSize > 0)
+        m_bFrameRequestPending = False
+        frNotifySendFrame = True
+        GoTo QH
     End If
+    bTemAlgo = (uCaptureFrame.NumTiles > 0) Or _
+               (uCaptureFrame.NumMoveRects > 0 And pvHasSupport(rfbEncCopyRect)) Or _
+               (uCaptureFrame.PointerShapeBufferSize > 0 And pvHasSupport(rfbEncPsCursor)) Or _
+               (uCaptureFrame.PointerPosition.Position.X <> -1 And pvHasSupport(rfbEncPsPointerPosition))
+    If Not bTemAlgo Then
+        '--- nada a enviar; mantem o pedido pendente para o proximo tick
+        GoTo QH
+    End If
+    '--- GDI (gated): nao reenvia a tela inteira identica ao ultimo frame enviado.
+    '--- No modo push (UltraVNC) nao deduplica, para nao arriscar tela presa.
+    If m_bClientGated And uCaptureFrame.GdiFullFrame And uCaptureFrame.NumDirtyRects = 1 _
+            And uCaptureFrame.NumTiles > 0 And Not m_bFullUpdateRequested And pvGdiFrameUnchanged(uCaptureFrame) Then
+        GoTo QH
+    End If
+    If m_uSendBuffer(ucsChaFrame).Pos > 0 Then
+        '--- frame anterior ainda nao drenou: descarta este (sem empilhar).
+        '--- Quem vigia/derruba a conexao travada e o pvWatchdogStall.
+        GoTo QH
+    End If
+    '--- consome o pedido ANTES de montar: pedidos que chegarem durante o envio
+    '--- (viewers com pipelining) ficam pendentes para o frame seguinte
+    If m_bClientGated Then
+        m_bFrameRequestPending = False
+    End If
+    If Not pvCaptureSend(uCaptureFrame, m_uSendBuffer(ucsChaFrame)) Then
+        If m_bClientGated Then
+            m_bFrameRequestPending = True
+        End If
+        GoTo QH
+    End If
+    m_bFullUpdateRequested = False
+    #If ImplUseDebugLog Then
+        m_lStatFrames = m_lStatFrames + 1
+        m_lStatTiles = m_lStatTiles + uCaptureFrame.NumTiles
+    #End If
+    pvGdiRememberFrame uCaptureFrame
+    bEnviouCursor = (uCaptureFrame.PointerShapeBufferSize > 0)
     If bEnviouCursor Then
         m_bCursorPendente = False
     End If
@@ -2931,7 +3419,7 @@ Friend Sub frCaptureSetupDeviceIndex(Optional ByVal Rotate As Long)
     lCount = cDevices.Count
     If lCount > 0 Then
         m_lDeviceIndex = (m_lDeviceIndex + Rotate) Mod lCount
-        vDevice = cDevices.Item(m_lDeviceIndex + 1)
+        vDevice = cDevices.item(m_lDeviceIndex + 1)
     End If
     If pvCaptureInit(m_uCaptureCtx, At(vDevice, 0), 1) Then
         For Each oConn In m_cConnections
@@ -2952,7 +3440,7 @@ Friend Function frCaptureSelectDevice(ByVal lIndex As Long) As Boolean
         Exit Function
     End If
     m_lDeviceIndex = lIndex
-    vDevice = cDevices.Item(lIndex + 1)
+    vDevice = cDevices.item(lIndex + 1)
     If pvCaptureInit(m_uCaptureCtx, At(vDevice, 0), 1) Then
         For Each oConn In m_cConnections
             oConn.frNotifyChangeDesktopSize
@@ -3174,10 +3662,16 @@ If hResult < 0 Then
         .Stride = uResource.RowPitch / IIf(uDuplDesc.ModeDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 4)
         .Context.Unmap .StageTexture, 0
     End With
+    #If ImplUseDebugLog Then
+        DebugLog MODULE_NAME, FUNC_NAME, "captura DXGI ativa: " & uCtx.Width & "x" & uCtx.Height & " (" & uCtx.Left & "," & uCtx.Top & ")", vbLogEventTypeInformation
+    #End If
     '--- success
 pvCaptureInit = True
     GoTo QH
 TryGdi:
+    #If ImplUseDebugLog Then
+        DebugLog MODULE_NAME, FUNC_NAME, "DXGI indisponivel; usando captura GDI (tela inteira a cada frame)", vbLogEventTypeWarning
+    #End If
     pvCaptureInit = pvCaptureInitGdi(uCtx)
 QH:
     Exit Function
@@ -3321,6 +3815,8 @@ Private Function pvCaptureFrame(uCtx As UcsCaptureContext, uFrame As UcsCaptureF
         If .GdiMode Then
             Call BitBlt(.hMemDC, 0, 0, .Width, .Height, .hScreenDC, 0, 0, vbSrcCopy)
 With uFrame
+                .GdiFullFrame = True
+                .GdiFullFrameSize = uCtx.Width * uCtx.Height * 4
                 .NumMoveRects = 0
                 .NumDirtyRects = 1
                 ReDim .DirtyRects(0 To 0) As D3D11_RECT
@@ -4598,6 +5094,7 @@ Private Function pvBufferSendAsync(uOutput As UcsBuffer) As Boolean
                 GoTo QH
             Else
                 uOutput.Pos = uOutput.Pos + lBytes
+                uOutput.StatBytes = uOutput.StatBytes + lBytes
             End If
         Loop
         If uOutput.Pos > 0 Then
@@ -5183,6 +5680,10 @@ End Property
 ' Base class events
 '=========================================================================
 
+Private Sub Class_Initialize()
+    m_lMaxFPS = LNG_DEF_MAX_FPS
+End Sub
+
 #If ImplZlib Or ImplConsole Then
 Private Sub Class_Terminate()
     #If ImplZlib Then
@@ -5195,3 +5696,9 @@ Private Sub Class_Terminate()
     #End If
 End Sub
 #End If
+
+
+
+
+
+
